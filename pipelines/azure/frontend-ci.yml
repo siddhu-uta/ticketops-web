@@ -1,0 +1,210 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - ticketops-web/**
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  - name: dockerRegistryServiceConnection
+    value: 'ticketops-acr-connection'
+  - name: imageRepository
+    value: 'ticketops-web'
+  - name: containerRegistry
+    value: 'ticketops.azurecr.io'
+  - name: dockerfilePath
+    value: 'ticketops-web/Dockerfile'
+  - name: tag
+    value: '$(Build.BuildNumber)'
+  - name: buildContext
+    value: 'ticketops-web'
+
+stages:
+  - stage: Build
+    displayName: 'Build & Test'
+    jobs:
+      - job: Build
+        displayName: 'Build Frontend'
+        steps:
+          - task: NodeTool@0
+            displayName: 'Setup Node.js'
+            inputs:
+              versionSpec: '20.x'
+
+          - script: |
+              cd ticketops-web
+              npm ci
+            displayName: 'Install Dependencies'
+
+          - script: |
+              cd ticketops-web
+              npm run lint || true
+            displayName: 'Run Linter'
+
+          - script: |
+              cd ticketops-web
+              npm run build
+            displayName: 'Build Application'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Build Artifacts'
+            inputs:
+              PathtoPublish: 'ticketops-web/dist'
+              ArtifactName: 'frontend-dist'
+
+  - stage: Security
+    displayName: 'Security Scanning'
+    dependsOn: Build
+    jobs:
+      - job: SecurityScan
+        displayName: 'Security Scan'
+        steps:
+          - script: |
+              cd ticketops-web
+              npm audit --audit-level=moderate || true
+            displayName: 'NPM Audit'
+
+          - script: |
+              # Install Trivy
+              wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | sudo apt-key add -
+              echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | sudo tee -a /etc/apt/sources.list.d/trivy.list
+              sudo apt-get update
+              sudo apt-get install trivy -y
+              
+              # Scan filesystem
+              trivy fs --severity HIGH,CRITICAL ticketops-web/ || true
+            displayName: 'Trivy Security Scan'
+
+  - stage: DockerBuild
+    displayName: 'Docker Build & Push'
+    dependsOn: Security
+    jobs:
+      - job: DockerBuild
+        displayName: 'Build & Push Docker Image'
+        steps:
+          - task: Docker@2
+            displayName: 'Build Docker Image'
+            inputs:
+              command: 'build'
+              repository: '$(imageRepository)'
+              dockerfile: '$(dockerfilePath)'
+              buildContext: '$(buildContext)'
+              tags: |
+                $(tag)
+                latest
+
+          - task: Docker@2
+            displayName: 'Push to Container Registry'
+            inputs:
+              command: 'push'
+              repository: '$(imageRepository)'
+              containerRegistry: '$(dockerRegistryServiceConnection)'
+              tags: |
+                $(tag)
+                latest
+
+  - stage: DeployDev
+    displayName: 'Deploy to Dev'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    jobs:
+      - deployment: DeployDev
+        displayName: 'Deploy to Dev Environment'
+        environment: 'dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@0
+                  displayName: 'Deploy to Kubernetes'
+                  inputs:
+                    action: 'deploy'
+                    kubernetesServiceConnection: 'ticketops-k8s-dev'
+                    namespace: 'ticketops-dev'
+                    manifests: |
+                      deploy/k8s/frontend/deployment.yml
+                      deploy/k8s/frontend/service.yml
+                      deploy/k8s/frontend/ingress.yml
+                    containers: '$(containerRegistry)/$(imageRepository):$(tag)'
+
+  - stage: DeployQA
+    displayName: 'Deploy to QA'
+    dependsOn: DockerBuild
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployQA
+        displayName: 'Deploy to QA Environment'
+        environment: 'qa'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@0
+                  displayName: 'Deploy to Kubernetes'
+                  inputs:
+                    action: 'deploy'
+                    kubernetesServiceConnection: 'ticketops-k8s-qa'
+                    namespace: 'ticketops-qa'
+                    manifests: |
+                      deploy/k8s/frontend/deployment.yml
+                      deploy/k8s/frontend/service.yml
+                      deploy/k8s/frontend/ingress.yml
+                    containers: '$(containerRegistry)/$(imageRepository):$(tag)'
+
+  - stage: DeployStaging
+    displayName: 'Deploy to Staging'
+    dependsOn: DeployQA
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployStaging
+        displayName: 'Deploy to Staging Environment'
+        environment: 'staging'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@0
+                  displayName: 'Deploy to Kubernetes'
+                  inputs:
+                    action: 'deploy'
+                    kubernetesServiceConnection: 'ticketops-k8s-staging'
+                    namespace: 'ticketops-staging'
+                    manifests: |
+                      deploy/k8s/frontend/deployment.yml
+                      deploy/k8s/frontend/service.yml
+                      deploy/k8s/frontend/ingress.yml
+                    containers: '$(containerRegistry)/$(imageRepository):$(tag)'
+
+  - stage: DeployProd
+    displayName: 'Deploy to Production'
+    dependsOn: DeployStaging
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployProd
+        displayName: 'Deploy to Production Environment'
+        environment: 'production'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: KubernetesManifest@0
+                  displayName: 'Deploy to Kubernetes'
+                  inputs:
+                    action: 'deploy'
+                    kubernetesServiceConnection: 'ticketops-k8s-prod'
+                    namespace: 'ticketops-prod'
+                    manifests: |
+                      deploy/k8s/frontend/deployment.yml
+                      deploy/k8s/frontend/service.yml
+                      deploy/k8s/frontend/ingress.yml
+                    containers: '$(containerRegistry)/$(imageRepository):$(tag)'
+
+                - script: |
+                    echo "🎉 Frontend deployed to Production!"
+                    echo "Image: $(containerRegistry)/$(imageRepository):$(tag)"
+                  displayName: 'Deployment Summary'
