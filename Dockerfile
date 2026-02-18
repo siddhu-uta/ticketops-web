@@ -11,7 +11,7 @@ COPY package*.json ./
 # Install dependencies
 RUN npm ci --silent
 
-# Copy source code
+# Copy all source files
 COPY . .
 
 # Build the application
